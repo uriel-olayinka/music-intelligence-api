@@ -5,6 +5,13 @@ from dotenv import load_dotenv
 import os
 from database import init_db, SessionLocal
 from models import SearchHistory
+import joblib
+import pandas as pd
+
+# Load the trained mood model bundle (model + scaler + features + labels)
+# and the track feature lookup ONCE at startup, not per request.
+mood_artifact = joblib.load("mood_model.joblib")
+mood_features_df = pd.read_csv("track_features.csv")
 
 init_db()
 
@@ -50,6 +57,52 @@ def search_track(track_name: str):
         "explicit": track["explicit"],
         "spotify_id": track["id"],
         "spotify_url": track["external_urls"]["spotify"]
+    }
+
+@app.get("/track/{track_name}/mood")
+def predict_mood(track_name: str):
+    # 1. Search Spotify for the track (same as the /track endpoint)
+    results = sp.search(q=track_name, limit=1, type="track")
+    items = results["tracks"]["items"]
+
+    if not items:
+        raise HTTPException(status_code=404, detail=f"No track found matching '{track_name}'")
+
+    track = items[0]
+    track_id = track["id"]
+
+    # 2. Look up this track's features in our dataset by track_id
+    match = mood_features_df[mood_features_df["track_id"] == track_id]
+
+    if match.empty:
+        raise HTTPException(
+            status_code=404,
+            detail=f"'{track['name']}' was found on Spotify but isn't in our mood dataset, so we can't predict its mood."
+        )
+
+    # 3. Pull the features in the exact order the model was trained on
+    features = mood_artifact["features"]      # ["danceability", "energy", "valence"]
+    X = match.iloc[[0]][features]             # 1-row DataFrame, keeps column names
+
+    # 4. Scale with the SAVED scaler, then predict with the SAVED model
+    X_scaled = mood_artifact["scaler"].transform(X)
+    cluster = int(mood_artifact["model"].predict(X_scaled)[0])
+    mood = mood_artifact["labels"][cluster]
+
+    # 5. Return the result
+    row = match.iloc[0]
+    return {
+        "name": track["name"],
+        "artist": track["artists"][0]["name"],
+        "spotify_id": track_id,
+        "mood": mood,
+        "cluster": cluster,
+        "features": {
+            "danceability": float(row["danceability"]),
+            "energy": float(row["energy"]),
+            "valence": float(row["valence"]),
+            "tempo": float(row["tempo"]),
+        }
     }
 
 @app.get("/artist/{artist_name}")
