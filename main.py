@@ -1,140 +1,120 @@
 from fastapi import FastAPI, HTTPException
-import spotipy
-from spotipy.oauth2 import SpotifyClientCredentials
 from dotenv import load_dotenv
-import os
 from database import init_db, SessionLocal
 from models import SearchHistory
 import joblib
 import pandas as pd
 
-# Load the trained mood model bundle (model + scaler + features + labels)
-# and the track feature lookup ONCE at startup, not per request.
 mood_artifact = joblib.load("mood_model.joblib")
 mood_features_df = pd.read_csv("track_features.csv")
 
-init_db()
-
 load_dotenv()
+init_db()
 
 app = FastAPI()
 
-sp = spotipy.Spotify(auth_manager=SpotifyClientCredentials(
-    client_id=os.getenv("SPOTIFY_CLIENT_ID"),
-    client_secret=os.getenv("SPOTIFY_CLIENT_SECRET"),
-))
+
+def find_track(track_name: str, artist: str | None = None):
+    # Returns the best-matching track row from the dataset, or None if nothing matches
+    name = track_name.lower().strip()
+    names = mood_features_df["track_name"].str.lower()
+
+    matches = mood_features_df[names == name]
+    if matches.empty:
+        matches = mood_features_df[names.str.contains(name, regex=False, na=False)]
+
+    if artist:
+        artist_col = matches["artists"].str.lower()
+        matches = matches[artist_col.str.contains(artist.lower().strip(), regex=False, na=False)]
+
+    if matches.empty:
+        return None
+    return matches.iloc[0]
+
+
+def save_search(query_type: str, query_value: str, result_name: str, track_id: str | None):
+    # Saves one search to the history table
+    db = SessionLocal()
+    db.add(SearchHistory(
+        query_type=query_type,
+        query_value=query_value,
+        result_name=result_name,
+        spotify_id=track_id,
+    ))
+    db.commit()
+    db.close()
+
 
 @app.get("/")
 def root():
+    # Health check
     return {"message": "Music API is alive"}
 
-@app.get("/track/{track_name}")
-def search_track(track_name: str):
-    results = sp.search(q=track_name, limit=1, type="track")
-    items = results["tracks"]["items"]
 
-    if not items:
+@app.get("/track/{track_name}")
+def search_track(track_name: str, artist: str | None = None):
+    # Looks up a track in the dataset and returns its details
+    track = find_track(track_name, artist)
+    if track is None:
         raise HTTPException(status_code=404, detail=f"No track found matching '{track_name}'")
 
-    track = items[0]
-
-    db = SessionLocal()
-    history_entry = SearchHistory(
-        query_type="track",
-        query_value=track_name,
-        result_name=track["name"],
-        spotify_id=track["id"]
-    )
-    db.add(history_entry)
-    db.commit()
-    db.close()
+    save_search("track", track_name, track["track_name"], track["track_id"])
 
     return {
-        "name": track["name"],
-        "artist": track["artists"][0]["name"],
-        "album": track["album"]["name"],
-        "duration_ms": track["duration_ms"],
-        "explicit": track["explicit"],
-        "spotify_id": track["id"],
-        "spotify_url": track["external_urls"]["spotify"]
+        "name": track["track_name"],
+        "artists": track["artists"].split(";"),
+        "spotify_id": track["track_id"],
+        "tempo": float(track["tempo"]),
     }
+
 
 @app.get("/track/{track_name}/mood")
-def predict_mood(track_name: str):
-    # 1. Search Spotify for the track (same as the /track endpoint)
-    results = sp.search(q=track_name, limit=1, type="track")
-    items = results["tracks"]["items"]
-
-    if not items:
+def predict_mood(track_name: str, artist: str | None = None):
+    # Predicts a track's mood using the saved k-means model
+    track = find_track(track_name, artist)
+    if track is None:
         raise HTTPException(status_code=404, detail=f"No track found matching '{track_name}'")
 
-    track = items[0]
-    track_id = track["id"]
-
-    # 2. Look up this track's features in our dataset by track_id
-    match = mood_features_df[mood_features_df["track_id"] == track_id]
-
-    if match.empty:
-        raise HTTPException(
-            status_code=404,
-            detail=f"'{track['name']}' was found on Spotify but isn't in our mood dataset, so we can't predict its mood."
-        )
-
-    # 3. Pull the features in the exact order the model was trained on
-    features = mood_artifact["features"]      # ["danceability", "energy", "valence"]
-    X = match.iloc[[0]][features]             # 1-row DataFrame, keeps column names
-
-    # 4. Scale with the SAVED scaler, then predict with the SAVED model
+    features = mood_artifact["features"]
+    X = pd.DataFrame([track[features].astype(float)])
     X_scaled = mood_artifact["scaler"].transform(X)
     cluster = int(mood_artifact["model"].predict(X_scaled)[0])
-    mood = mood_artifact["labels"][cluster]
 
-    # 5. Return the result
-    row = match.iloc[0]
     return {
-        "name": track["name"],
-        "artist": track["artists"][0]["name"],
-        "spotify_id": track_id,
-        "mood": mood,
+        "name": track["track_name"],
+        "artists": track["artists"].split(";"),
+        "spotify_id": track["track_id"],
+        "mood": mood_artifact["labels"][cluster],
         "cluster": cluster,
         "features": {
-            "danceability": float(row["danceability"]),
-            "energy": float(row["energy"]),
-            "valence": float(row["valence"]),
-            "tempo": float(row["tempo"]),
-        }
+            "danceability": float(track["danceability"]),
+            "energy": float(track["energy"]),
+            "valence": float(track["valence"]),
+            "tempo": float(track["tempo"]),
+        },
     }
+
 
 @app.get("/artist/{artist_name}")
 def search_artist(artist_name: str):
-    results = sp.search(q=artist_name, limit=1, type="artist")
-    items = results["artists"]["items"]
+    # Lists tracks in the dataset by a given artist
+    artist_col = mood_features_df["artists"].str.lower()
+    matches = mood_features_df[artist_col.str.contains(artist_name.lower().strip(), regex=False, na=False)]
+    if matches.empty:
+        raise HTTPException(status_code=404, detail=f"No artist found matching '{artist_name}'")
 
-    if not items:
-        raise HTTPException(404, detail=f"No artist found matching '{artist_name}'")
-
-    artist = items[0]
-
-    db = SessionLocal()
-    history_entry = SearchHistory(
-        query_type="artist",
-        query_value=artist_name,
-        result_name=artist["name"],
-        spotify_id=artist["id"]
-    )
-    db.add(history_entry)
-    db.commit()
-    db.close()
+    save_search("artist", artist_name, artist_name, None)
 
     return {
-        "name": artist["name"],
-        "spotify_id": artist["id"],
-        "spotify_url": artist["external_urls"]["spotify"],
-        "image_url": artist["images"][0]["url"] if artist["images"] else None
+        "artist": artist_name,
+        "track_count": len(matches),
+        "tracks": matches["track_name"].head(20).tolist(),
     }
+
 
 @app.get("/history")
 def get_history():
+    # Returns the 20 most recent searches
     db = SessionLocal()
     entries = db.query(SearchHistory).order_by(SearchHistory.searched_at.desc()).limit(20).all()
     db.close()
@@ -145,7 +125,7 @@ def get_history():
             "query_value": e.query_value,
             "result_name": e.result_name,
             "spotify_id": e.spotify_id,
-            "searched_at": e.searched_at
+            "searched_at": e.searched_at,
         }
         for e in entries
     ]
